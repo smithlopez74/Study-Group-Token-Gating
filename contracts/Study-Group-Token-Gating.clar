@@ -7,6 +7,12 @@
 (define-constant err-group-full (err u105))
 (define-constant err-already-member (err u106))
 
+(define-constant reputation-per-contribution u10)
+(define-constant reputation-per-week-active u5)
+(define-constant reputation-decay-threshold u4320)
+(define-constant min-reputation-for-privileges u100)
+(define-constant max-reputation u1000)
+
 (define-data-var group-id-nonce uint u0)
 
 (define-map study-groups
@@ -241,5 +247,91 @@
 (define-trait study-group-nft-trait
   (
     (get-owner (uint) (response (optional principal) uint))
+  )
+)
+
+
+(define-map member-reputation
+  { group-id: uint, member: principal }
+  {
+    total-score: uint,
+    last-updated: uint,
+    consistency-streak: uint
+  }
+)
+
+(define-private (calculate-reputation-bonus (member-info {joined-at: uint, contributions: uint, last-activity: uint}))
+  (let
+    (
+      (blocks-since-join (- stacks-block-height (get joined-at member-info)))
+      (weeks-active (/ blocks-since-join u1008))
+      (contribution-points (* (get contributions member-info) reputation-per-contribution))
+      (consistency-points (* weeks-active reputation-per-week-active))
+      (total-points (+ contribution-points consistency-points))
+    )
+    (if (> total-points max-reputation) max-reputation total-points)
+  )
+)
+
+(define-private (update-member-reputation (group-id uint) (member principal))
+  (let
+    (
+      (member-key { group-id: group-id, member: member })
+      (member-info (unwrap! (map-get? group-members member-key) (err u500)))
+      (current-rep (default-to { total-score: u0, last-updated: u0, consistency-streak: u0 } 
+                               (map-get? member-reputation member-key)))
+      (new-score (calculate-reputation-bonus member-info))
+      (blocks-since-update (- stacks-block-height (get last-updated current-rep)))
+      (is-consistent (< blocks-since-update reputation-decay-threshold))
+      (new-streak (if is-consistent (+ (get consistency-streak current-rep) u1) u0))
+    )
+    (map-set member-reputation member-key
+      {
+        total-score: new-score,
+        last-updated: stacks-block-height,
+        consistency-streak: new-streak
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (claim-reputation (group-id uint))
+  (let
+    (
+      (member-key { group-id: group-id, member: tx-sender })
+    )
+    (asserts! (is-some (map-get? group-members member-key)) err-unauthorized)
+    (unwrap! (update-member-reputation group-id tx-sender) err-not-found)
+    (ok true)
+  )
+)
+
+(define-public (promote-member (group-id uint) (member principal))
+  (let
+    (
+      (group-info (unwrap! (map-get? study-groups group-id) err-not-found))
+      (promoter-rep (default-to { total-score: u0, last-updated: u0, consistency-streak: u0 }
+                                (map-get? member-reputation { group-id: group-id, member: tx-sender })))
+    )
+    (asserts! (is-eq tx-sender (get creator group-info)) err-owner-only)
+    (asserts! (>= (get total-score promoter-rep) min-reputation-for-privileges) err-unauthorized)
+    
+    (unwrap! (add-group-activity group-id "promotion" "Member promoted by high-reputation member") err-not-found)
+    (ok true)
+  )
+)
+
+(define-read-only (get-member-reputation (group-id uint) (member principal))
+  (map-get? member-reputation { group-id: group-id, member: member })
+)
+
+(define-read-only (check-reputation-privileges (group-id uint) (member principal))
+  (let
+    (
+      (rep-info (default-to { total-score: u0, last-updated: u0, consistency-streak: u0 }
+                           (map-get? member-reputation { group-id: group-id, member: member })))
+    )
+    (>= (get total-score rep-info) min-reputation-for-privileges)
   )
 )

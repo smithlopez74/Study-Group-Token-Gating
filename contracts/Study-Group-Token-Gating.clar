@@ -13,6 +13,14 @@
 (define-constant min-reputation-for-privileges u100)
 (define-constant max-reputation u1000)
 
+(define-constant milestone-basic-activity u25)
+(define-constant milestone-high-engagement u75) 
+(define-constant milestone-super-active u150)
+(define-constant reward-basic u500000)
+(define-constant reward-high u1500000)
+(define-constant reward-super u3000000)
+(define-constant min-members-for-rewards u3)
+
 (define-data-var group-id-nonce uint u0)
 
 (define-map study-groups
@@ -333,5 +341,151 @@
                            (map-get? member-reputation { group-id: group-id, member: member })))
     )
     (>= (get total-score rep-info) min-reputation-for-privileges)
+  )
+)
+
+
+
+(define-map group-rewards
+  uint
+  {
+    total-earned: uint,
+    last-milestone: uint,
+    rewards-claimed: uint,
+    milestone-achieved-at: uint
+  }
+)
+
+(define-map reward-distributions
+  { group-id: uint, distribution-id: uint }
+  {
+    total-amount: uint,
+    per-member-share: uint,
+    eligible-members: uint,
+    distributed-at: uint
+  }
+)
+
+(define-map member-reward-claims
+  { group-id: uint, member: principal, distribution-id: uint }
+  { amount-claimed: uint, claimed-at: uint }
+)
+
+(define-data-var reward-distribution-nonce uint u0)
+
+(define-private (calculate-total-group-activity (group-id uint))
+  (let
+    (
+      (group-info (unwrap! (map-get? study-groups group-id) u0))
+      (activity-count (default-to u0 (map-get? group-activity-nonce group-id)))
+    )
+    (+ activity-count (* (get current-members group-info) u2))
+  )
+)
+
+(define-private (check-milestone-eligibility (group-id uint))
+  (let
+    (
+      (group-info (unwrap! (map-get? study-groups group-id) (err u404)))
+      (total-activity (calculate-total-group-activity group-id))
+      (current-rewards (default-to { total-earned: u0, last-milestone: u0, rewards-claimed: u0, milestone-achieved-at: u0 }
+                                  (map-get? group-rewards group-id)))
+    )
+    (asserts! (>= (get current-members group-info) min-members-for-rewards) (err u400))
+    (asserts! (get is-active group-info) (err u401))
+    
+    (if (and (>= total-activity milestone-super-active) (< (get last-milestone current-rewards) milestone-super-active))
+        (ok { milestone: milestone-super-active, reward: reward-super })
+        (if (and (>= total-activity milestone-high-engagement) (< (get last-milestone current-rewards) milestone-high-engagement))
+            (ok { milestone: milestone-high-engagement, reward: reward-high })
+            (if (and (>= total-activity milestone-basic-activity) (< (get last-milestone current-rewards) milestone-basic-activity))
+                (ok { milestone: milestone-basic-activity, reward: reward-basic })
+                (err u402)
+            )
+        )
+    )
+  )
+)
+
+(define-public (claim-milestone-reward (group-id uint))
+  (let
+    (
+      (milestone-info (unwrap! (check-milestone-eligibility group-id) err-unauthorized))
+      (current-rewards (default-to { total-earned: u0, last-milestone: u0, rewards-claimed: u0, milestone-achieved-at: u0 }
+                                  (map-get? group-rewards group-id)))
+      (reward-amount (get reward milestone-info))
+    )
+    (map-set group-rewards group-id
+      {
+        total-earned: (+ (get total-earned current-rewards) reward-amount),
+        last-milestone: (get milestone milestone-info),
+        rewards-claimed: (get rewards-claimed current-rewards),
+        milestone-achieved-at: stacks-block-height
+      }
+    )
+    
+    (unwrap! (add-group-activity group-id "milestone" "Group achieved activity milestone and earned rewards") err-not-found)
+    (ok reward-amount)
+  )
+)
+
+(define-public (distribute-group-rewards (group-id uint))
+  (let
+    (
+      (group-info (unwrap! (map-get? study-groups group-id) err-not-found))
+      (reward-info (unwrap! (map-get? group-rewards group-id) err-not-found))
+      (available-rewards (- (get total-earned reward-info) (get rewards-claimed reward-info)))
+      (member-count (get current-members group-info))
+      (distribution-id (+ (var-get reward-distribution-nonce) u1))
+      (per-member-amount (/ available-rewards member-count))
+    )
+    (asserts! (is-eq tx-sender (get creator group-info)) err-owner-only)
+    (asserts! (> available-rewards u0) err-not-found)
+    (asserts! (> member-count u0) err-not-found)
+    
+    (map-set reward-distributions 
+      { group-id: group-id, distribution-id: distribution-id }
+      {
+        total-amount: available-rewards,
+        per-member-share: per-member-amount,
+        eligible-members: member-count,
+        distributed-at: stacks-block-height
+      }
+    )
+    
+    (map-set group-rewards group-id
+      (merge reward-info { rewards-claimed: (get total-earned reward-info) })
+    )
+    
+    (var-set reward-distribution-nonce distribution-id)
+    (unwrap! (add-group-activity group-id "distribution" "Rewards distributed to group members") err-not-found)
+    (ok distribution-id)
+  )
+)
+
+(define-read-only (get-group-rewards (group-id uint))
+  (map-get? group-rewards group-id)
+)
+
+(define-read-only (get-reward-distribution (group-id uint) (distribution-id uint))
+  (map-get? reward-distributions { group-id: group-id, distribution-id: distribution-id })
+)
+
+(define-read-only (check-milestone-status (group-id uint))
+  (let
+    (
+      (total-activity (calculate-total-group-activity group-id))
+      (current-rewards (default-to { total-earned: u0, last-milestone: u0, rewards-claimed: u0, milestone-achieved-at: u0 }
+                                  (map-get? group-rewards group-id)))
+    )
+    {
+      current-activity: total-activity,
+      next-milestone: (if (< (get last-milestone current-rewards) milestone-basic-activity)
+                         milestone-basic-activity
+                         (if (< (get last-milestone current-rewards) milestone-high-engagement)
+                             milestone-high-engagement
+                             milestone-super-active)),
+      progress-percentage: (/ (* total-activity u100) milestone-super-active)
+    }
   )
 )

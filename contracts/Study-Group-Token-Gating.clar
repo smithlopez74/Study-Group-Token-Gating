@@ -21,6 +21,14 @@
 (define-constant reward-super u3000000)
 (define-constant min-members-for-rewards u3)
 
+(define-constant err-not-mentor (err u107))
+(define-constant err-already-has-mentor (err u108))
+(define-constant err-cannot-mentor-self (err u109))
+(define-constant err-max-mentees-reached (err u110))
+(define-constant max-mentees-per-mentor u5)
+(define-constant mentor-bonus-per-mentee-contribution u3)
+(define-constant min-contributions-to-mentor u5)
+
 (define-data-var group-id-nonce uint u0)
 
 (define-map study-groups
@@ -488,4 +496,120 @@
       progress-percentage: (/ (* total-activity u100) milestone-super-active)
     }
   )
+)
+
+
+(define-map group-mentors
+  { group-id: uint, mentor: principal }
+  {
+    total-mentees: uint,
+    active-mentees: uint,
+    total-mentee-contributions: uint,
+    mentor-since: uint,
+    bonus-reputation-earned: uint
+  }
+)
+
+(define-map mentorship-relationships
+  { group-id: uint, mentee: principal }
+  {
+    mentor: principal,
+    started-at: uint,
+    mentee-contributions-under-mentor: uint,
+    is-active: bool
+  }
+)
+
+(define-public (become-mentor (group-id uint))
+  (let
+    (
+      (member-key { group-id: group-id, member: tx-sender })
+      (member-info (unwrap! (map-get? group-members member-key) err-unauthorized))
+      (mentor-key { group-id: group-id, mentor: tx-sender })
+    )
+    (asserts! (>= (get contributions member-info) min-contributions-to-mentor) err-unauthorized)
+    (asserts! (is-none (map-get? group-mentors mentor-key)) err-already-exists)
+    (map-set group-mentors mentor-key
+      {
+        total-mentees: u0,
+        active-mentees: u0,
+        total-mentee-contributions: u0,
+        mentor-since: stacks-block-height,
+        bonus-reputation-earned: u0
+      }
+    )
+    (unwrap! (add-group-activity group-id "mentorship" "Member became a mentor") err-not-found)
+    (ok true)
+  )
+)
+
+(define-public (request-mentorship (group-id uint) (mentor principal))
+  (let
+    (
+      (member-key { group-id: group-id, member: tx-sender })
+      (mentor-key { group-id: group-id, mentor: mentor })
+      (mentee-key { group-id: group-id, mentee: tx-sender })
+      (mentor-info (unwrap! (map-get? group-mentors mentor-key) err-not-mentor))
+    )
+    (asserts! (not (is-eq tx-sender mentor)) err-cannot-mentor-self)
+    (asserts! (is-some (map-get? group-members member-key)) err-unauthorized)
+    (asserts! (is-none (map-get? mentorship-relationships mentee-key)) err-already-has-mentor)
+    (asserts! (< (get active-mentees mentor-info) max-mentees-per-mentor) err-max-mentees-reached)
+    (map-set mentorship-relationships mentee-key
+      {
+        mentor: mentor,
+        started-at: stacks-block-height,
+        mentee-contributions-under-mentor: u0,
+        is-active: true
+      }
+    )
+    (map-set group-mentors mentor-key
+      (merge mentor-info 
+        {
+          total-mentees: (+ (get total-mentees mentor-info) u1),
+          active-mentees: (+ (get active-mentees mentor-info) u1)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (record-mentee-progress (group-id uint))
+  (let
+    (
+      (mentee-key { group-id: group-id, mentee: tx-sender })
+      (relationship (unwrap! (map-get? mentorship-relationships mentee-key) err-not-found))
+      (mentor-key { group-id: group-id, mentor: (get mentor relationship) })
+      (mentor-info (unwrap! (map-get? group-mentors mentor-key) err-not-mentor))
+      (bonus-rep mentor-bonus-per-mentee-contribution)
+    )
+    (asserts! (get is-active relationship) err-unauthorized)
+    (map-set mentorship-relationships mentee-key
+      (merge relationship 
+        { mentee-contributions-under-mentor: (+ (get mentee-contributions-under-mentor relationship) u1) }
+      )
+    )
+    (map-set group-mentors mentor-key
+      (merge mentor-info
+        {
+          total-mentee-contributions: (+ (get total-mentee-contributions mentor-info) u1),
+          bonus-reputation-earned: (+ (get bonus-reputation-earned mentor-info) bonus-rep)
+        }
+      )
+    )
+    (ok bonus-rep)
+  )
+)
+
+(define-read-only (get-mentor-info (group-id uint) (mentor principal))
+  (map-get? group-mentors { group-id: group-id, mentor: mentor })
+)
+
+(define-read-only (get-mentorship-relationship (group-id uint) (mentee principal))
+  (map-get? mentorship-relationships { group-id: group-id, mentee: mentee })
+)
+
+(define-read-only (is-mentor (group-id uint) (member principal))
+  (is-some (map-get? group-mentors { group-id: group-id, mentor: member }))
 )

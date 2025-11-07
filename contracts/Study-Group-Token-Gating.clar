@@ -613,3 +613,130 @@
 (define-read-only (is-mentor (group-id uint) (member principal))
   (is-some (map-get? group-mentors { group-id: group-id, mentor: member }))
 )
+
+
+(define-map group-challenges
+  { group-id: uint, challenge-id: uint }
+  {
+    title: (string-ascii 60),
+    description: (string-ascii 150),
+    creator: principal,
+    difficulty-multiplier: uint,
+    max-completions: uint,
+    current-completions: uint,
+    created-at: uint,
+    deadline: uint,
+    is-active: bool
+  }
+)
+
+(define-map challenge-completions
+  { group-id: uint, challenge-id: uint, member: principal }
+  {
+    completed-at: uint,
+    completion-rank: uint,
+    bonus-points-earned: uint
+  }
+)
+
+(define-map group-challenge-nonce
+  uint
+  uint
+)
+
+(define-constant base-challenge-points u20)
+(define-constant first-place-multiplier u3)
+(define-constant second-place-multiplier u2)
+(define-constant err-challenge-expired (err u111))
+(define-constant err-challenge-full (err u112))
+(define-constant err-already-completed (err u113))
+
+(define-public (launch-challenge 
+  (group-id uint)
+  (title (string-ascii 60))
+  (description (string-ascii 150))
+  (difficulty-multiplier uint)
+  (max-completions uint)
+  (blocks-until-deadline uint)
+)
+  (let
+    (
+      (group-info (unwrap! (map-get? study-groups group-id) err-not-found))
+      (current-nonce (default-to u0 (map-get? group-challenge-nonce group-id)))
+      (challenge-id (+ current-nonce u1))
+      (deadline (+ stacks-block-height blocks-until-deadline))
+    )
+    (asserts! (is-eq tx-sender (get creator group-info)) err-owner-only)
+    (asserts! (get is-active group-info) err-not-found)
+    (asserts! (and (>= difficulty-multiplier u1) (<= difficulty-multiplier u5)) err-invalid-nft)
+    (asserts! (> max-completions u0) err-invalid-nft)
+    
+    (map-set group-challenges { group-id: group-id, challenge-id: challenge-id }
+      {
+        title: title,
+        description: description,
+        creator: tx-sender,
+        difficulty-multiplier: difficulty-multiplier,
+        max-completions: max-completions,
+        current-completions: u0,
+        created-at: stacks-block-height,
+        deadline: deadline,
+        is-active: true
+      }
+    )
+    
+    (map-set group-challenge-nonce group-id challenge-id)
+    (unwrap! (add-group-activity group-id "challenge" "New challenge launched") err-not-found)
+    (ok challenge-id)
+  )
+)
+
+(define-public (complete-challenge (group-id uint) (challenge-id uint))
+  (let
+    (
+      (member-key { group-id: group-id, member: tx-sender })
+      (challenge-key { group-id: group-id, challenge-id: challenge-id })
+      (completion-key { group-id: group-id, challenge-id: challenge-id, member: tx-sender })
+      (challenge-info (unwrap! (map-get? group-challenges challenge-key) err-not-found))
+      (current-rank (+ (get current-completions challenge-info) u1))
+      (rank-multiplier (if (is-eq current-rank u1)
+                          first-place-multiplier
+                          (if (is-eq current-rank u2)
+                              second-place-multiplier
+                              u1)))
+      (bonus-points (* (* base-challenge-points (get difficulty-multiplier challenge-info)) rank-multiplier))
+    )
+    (asserts! (is-some (map-get? group-members member-key)) err-unauthorized)
+    (asserts! (get is-active challenge-info) err-not-found)
+    (asserts! (< stacks-block-height (get deadline challenge-info)) err-challenge-expired)
+    (asserts! (< (get current-completions challenge-info) (get max-completions challenge-info)) err-challenge-full)
+    (asserts! (is-none (map-get? challenge-completions completion-key)) err-already-completed)
+    
+    (map-set challenge-completions completion-key
+      {
+        completed-at: stacks-block-height,
+        completion-rank: current-rank,
+        bonus-points-earned: bonus-points
+      }
+    )
+    
+    (map-set group-challenges challenge-key
+      (merge challenge-info { current-completions: current-rank })
+    )
+    
+    (unwrap! (add-group-activity group-id "completion" "Challenge completed by member") err-not-found)
+    (ok bonus-points)
+  )
+)
+
+(define-read-only (get-challenge (group-id uint) (challenge-id uint))
+  (map-get? group-challenges { group-id: group-id, challenge-id: challenge-id })
+)
+
+(define-read-only (get-challenge-completion (group-id uint) (challenge-id uint) (member principal))
+  (map-get? challenge-completions { group-id: group-id, challenge-id: challenge-id, member: member })
+)
+
+(define-read-only (get-active-challenges-count (group-id uint))
+  (default-to u0 (map-get? group-challenge-nonce group-id))
+)
